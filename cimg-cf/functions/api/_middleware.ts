@@ -11,6 +11,14 @@
  * （login 驗 Cf-Access-Jwt-Assertion，refresh 驗 refresh_token Cookie），
  * 這裡直接放行、不重複驗證。
  *
+ * `/api/rs/*`（`/api/rs/sync`、`/api/rs/initdb`）是 cimg-rs `--sync` 模式
+ * 打的路徑，走的是完全獨立的身份體系：Cloudflare Access Service Token
+ * （`CF-Access-Client-Id` / `CF-Access-Client-Secret` header），驗證發生在
+ * Access edge 層，不會有、也不該要求 `access_token` Cookie（rs 是背景程式，
+ * 沒有瀏覽器 session）。這裡直接放行，不再套用下面的 App JWT 驗證；
+ * Access Application 那邊務必把這個路徑設成需要 Service Token 才能通過
+ * （不是 Bypass），不然就變成完全沒驗證。
+ *
  * 其餘所有 `/api/*` 路徑（含 `/api/img`，因為 Cookie 現在涵蓋整個 `/api/*`，
  * 不再只限縮給 `/api/img`）一律只驗 `access_token` Cookie 裡的 App JWT
  * 簽章 / 效期，直接從 payload 拿 email / userId 塞進 context.data，
@@ -25,12 +33,13 @@ import { verifyAppToken } from '../utils/jwt'
 import { ACCESS_TOKEN_COOKIE_NAME, getCookie } from '../utils/cookie'
 
 const SKIP_AUTH_PATHS = new Set(['/api/auth/login', '/api/auth/refresh'])
+const SKIP_AUTH_PREFIXES = ['/api/rs/']
 
 export const onRequest: PagesFunction<Env, any, AuthContext> = async (context) => {
   const { env, request } = context
   const { pathname } = new URL(request.url)
 
-  if (SKIP_AUTH_PATHS.has(pathname)) {
+  if (SKIP_AUTH_PATHS.has(pathname) || SKIP_AUTH_PREFIXES.some((prefix) => pathname.startsWith(prefix))) {
     return await context.next()
   }
 
