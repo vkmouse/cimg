@@ -3,16 +3,22 @@
 
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
+use tao::platform::unix::WindowExtUnix;
 use tao::{
     event_loop::{ControlFlow, EventLoop, EventLoopBuilder},
     window::WindowBuilder,
 };
+#[cfg(target_os = "linux")]
+use wry::WebViewBuilderExtUnix;
 use wry::{WebContext, WebViewBuilder};
 
 use crate::config::Config;
 use crate::db::Database;
 use crate::handlers::{dispatch, AppEvent};
 use crate::webview::intercept::{intercept_context_script, parse_intercepted_context};
+#[cfg(target_os = "linux")]
+use crate::webview::platform;
 
 /// 偽裝成 Chrome 的 User-Agent。
 const CHROME_USER_AGENT: &str =
@@ -44,6 +50,10 @@ fn to_absolute(path: PathBuf) -> PathBuf {
 
 /// Set up and run the application event loop. Does not return.
 pub fn run() -> wry::Result<()> {
+    // 要在任何執行緒與 GTK 啟動之前設定環境變數。
+    #[cfg(target_os = "linux")]
+    platform::prepare_process();
+
     // 所有設定值一律從環境變數讀,缺任何一個都會在這裡直接印出完整清單並
     // exit(1),不分「一般模式」或「--sync 模式」個別檢查(細節見 `config.rs`)。
     let config = Config::from_env();
@@ -78,17 +88,26 @@ pub fn run() -> wry::Result<()> {
         return Ok(());
     }
 
+    // 以下開始需要圖形介面；上面兩個命令列模式沒有顯示也要能跑，所以檢查放在這裡。
+    #[cfg(target_os = "linux")]
+    if let Err(e) = platform::check_display() {
+        eprintln!("[app] {e}");
+        std::process::exit(1);
+    }
+
     let webview_data_dir = data_dir.join("webview_data");
     std::fs::create_dir_all(&webview_data_dir).expect("無法建立 webview 資料目錄");
 
     // 資料庫檔案放在 data dir 底下,跟 webview_data 平行,啟動時就會自動建表。
     let db = Database::open(&db_path).expect("無法初始化資料庫");
 
-    let mut web_context = WebContext::new(Some(webview_data_dir));
-
     let event_loop: EventLoop<AppEvent> =
         EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+
+    // Linux 上 `WebContext` 要等 GTK 初始化後才能建立（否則 panic），
+    // 而 GTK 是在建立 event loop 時初始化的，所以順序不能往前搬。
+    let mut web_context = WebContext::new(Some(webview_data_dir));
 
     let window = WindowBuilder::new()
         .with_title("Browser")
@@ -105,7 +124,7 @@ pub fn run() -> wry::Result<()> {
     // `with_ipc_handler` 要求 `'static move` closure,而 `config` 之後在
     // `event_loop.run` 裡還要再用一次,所以這裡複製一份給 ipc handler 專用。
     let ipc_config = config.clone();
-    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
+    let builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_user_agent(CHROME_USER_AGENT)
         .with_initialization_script(&intercept_context_script(&target_api_urls))
         .with_ipc_handler(move |request| {
@@ -132,8 +151,13 @@ pub fn run() -> wry::Result<()> {
                 let _ = proxy.send_event(AppEvent::GetDetailInfoReceived(ctx));
             }
         })
-        .with_url(&config.url)
-        .build(&window)?;
+        .with_url(&config.url);
+
+    #[cfg(windows)]
+    let webview = builder.build(&window)?;
+    // Linux：掛在視窗預設的 GTK 容器上，X11 與 Wayland 都適用。
+    #[cfg(target_os = "linux")]
+    let webview = builder.build_gtk(window.default_vbox().expect("無法取得視窗的 GTK 容器"))?;
 
     event_loop.run(move |event, _, control_flow| {
         // 事件驅動:沒有事件就讓執行緒休息。
